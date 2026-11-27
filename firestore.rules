@@ -1,0 +1,316 @@
+rules_version = '2';
+
+// CampusConnect — Security Rules (Multi-Host Approval, DB Control & 100+ Concurrent Scale)
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isRegistered() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isPlatformOwner() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/platform_config/owner)
+        && get(/databases/$(database)/documents/platform_config/owner).data.ownerUid == request.auth.uid;
+    }
+
+    function isApprovedCommunity(communityId) {
+      let comm = get(/databases/$(database)/documents/communities/$(communityId)).data;
+      return !('approvalStatus' in comm) || comm.approvalStatus == 'approved';
+    }
+
+    function isCommunityHost(communityId) {
+      return isRegistered()
+        && userDoc().role == 'host'
+        && userDoc().communityId == communityId;
+    }
+
+    function isCommunityOwner(communityId) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/communities/$(communityId))
+        && get(/databases/$(database)/documents/communities/$(communityId)).data.hostUid == request.auth.uid;
+    }
+
+    function isApprovedStudent(communityId) {
+      return isRegistered()
+        && userDoc().role == 'student'
+        && userDoc().communityId == communityId
+        && userDoc().faceEnrolled == true
+        && userDoc().hostApproved == true;
+    }
+
+    function sameCommunityMember(communityId) {
+      return isCommunityHost(communityId) || isApprovedStudent(communityId);
+    }
+
+    function electionDoc(electionId) {
+      return get(/databases/$(database)/documents/elections/$(electionId)).data;
+    }
+
+    // 0. Platform Owner (Database Control Admin)
+    match /platform_config/{docId} {
+      allow get: if isSignedIn();
+      allow create: if isSignedIn()
+        && docId == 'owner'
+        && !exists(/databases/$(database)/documents/platform_config/owner)
+        && request.resource.data.ownerUid == request.auth.uid;
+      allow update, delete: if isPlatformOwner();
+    }
+
+    // 1. Public code uniqueness check
+    match /community_codes/{code} {
+      allow get: if true;
+      allow list: if isPlatformOwner();
+      allow create: if isSignedIn()
+        && request.resource.data.hostUid == request.auth.uid
+        && !exists(/databases/$(database)/documents/community_codes/$(code));
+      allow update: if false;
+      allow delete: if isPlatformOwner();
+    }
+
+    // 2. Community Registration Fee Payments
+    match /community_payments/{paymentId} {
+      allow read: if isPlatformOwner() || (isSignedIn() && resource.data.hostUid == request.auth.uid);
+      allow create: if isSignedIn()
+        && request.resource.data.hostUid == request.auth.uid
+        && request.resource.data.feePlanInr in [5, 10];
+      allow update: if false;
+      allow delete: if isPlatformOwner();
+    }
+
+    // 3. Communities, Classrooms, Notices & Activities
+    match /communities/{communityId} {
+      allow read: if sameCommunityMember(communityId) || isCommunityOwner(communityId) || isPlatformOwner();
+      allow list: if isPlatformOwner();
+      allow create: if isSignedIn()
+        && request.resource.data.hostUid == request.auth.uid
+        && request.resource.data.feePaidInr in [5, 10];
+      allow update: if isPlatformOwner()
+        || (
+          isCommunityHost(communityId)
+          && isApprovedCommunity(communityId)
+          && (
+            !('approvalStatus' in request.resource.data)
+            || !('approvalStatus' in resource.data)
+            || request.resource.data.approvalStatus == resource.data.approvalStatus
+          )
+        );
+      allow delete: if isCommunityHost(communityId) || isPlatformOwner();
+
+      match /classrooms/{classroomId} {
+        allow read: if sameCommunityMember(communityId) || isPlatformOwner();
+        allow create, update, delete: if (isCommunityHost(communityId) && isApprovedCommunity(communityId))
+          || isCommunityOwner(communityId)
+          || isPlatformOwner();
+      }
+
+      match /activities/{activityId} {
+        allow read: if sameCommunityMember(communityId) || isPlatformOwner();
+        allow create, update, delete: if (isCommunityHost(communityId) && isApprovedCommunity(communityId))
+          || isCommunityOwner(communityId)
+          || isPlatformOwner();
+      }
+
+      match /announcements/{announcementId} {
+        allow read: if sameCommunityMember(communityId) || isPlatformOwner();
+        allow create, delete: if (isCommunityHost(communityId) && isApprovedCommunity(communityId))
+          || isCommunityOwner(communityId)
+          || isPlatformOwner();
+        allow update: if (isCommunityHost(communityId) && isApprovedCommunity(communityId))
+          || isCommunityOwner(communityId)
+          || isPlatformOwner()
+          || (
+            sameCommunityMember(communityId)
+            && isApprovedCommunity(communityId)
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likedBy', 'comments'])
+          );
+      }
+    }
+
+    // 4. Host-Registered Student Emails
+    match /student_invites/{email} {
+      allow get: if true;
+      allow list: if isPlatformOwner() || (isSignedIn() && userDoc().role == 'host' && resource.data.communityId == userDoc().communityId);
+      allow create: if (isCommunityHost(request.resource.data.communityId) && isApprovedCommunity(request.resource.data.communityId))
+        || isPlatformOwner();
+      allow update: if isPlatformOwner()
+        || (isCommunityHost(resource.data.communityId) && isApprovedCommunity(resource.data.communityId))
+        || (
+          isSignedIn()
+          && request.auth.token.email == email
+          && request.resource.data.communityId == resource.data.communityId
+          && request.resource.data.email == resource.data.email
+          && (
+            request.resource.data.onboardingStatus == 'pending_host_approval'
+            || (
+              request.resource.data.onboardingStatus == resource.data.onboardingStatus
+              && resource.data.onboardingStatus == 'approved'
+            )
+          )
+        );
+      allow delete: if resource == null
+        || isCommunityHost(resource.data.communityId)
+        || isPlatformOwner();
+    }
+
+    // 5. Student, Host & Candidate Profiles
+    match /users/{uid} {
+      allow get: if isSignedIn() && (
+        request.auth.uid == uid
+        || userDoc().communityId == resource.data.communityId
+        || isPlatformOwner()
+      );
+      allow list: if isPlatformOwner()
+        || (
+          isSignedIn()
+          && isRegistered()
+          && userDoc().communityId == resource.data.communityId
+        );
+      allow create: if isSignedIn() && request.auth.uid == uid && (
+        (
+          request.resource.data.role == 'host'
+          && get(/databases/$(database)/documents/communities/$(request.resource.data.communityId)).data.hostUid == request.auth.uid
+        )
+        || (
+          request.resource.data.role == 'student'
+          && request.resource.data.hostApproved == false
+          && request.auth.token.email == request.resource.data.email
+          && get(/databases/$(database)/documents/student_invites/$(request.auth.token.email)).data.communityId == request.resource.data.communityId
+        )
+      );
+      allow update: if isPlatformOwner()
+        || isCommunityHost(resource.data.communityId)
+        || (
+          isSignedIn()
+          && request.auth.uid == uid
+          && request.resource.data.role == resource.data.role
+          && request.resource.data.communityId == resource.data.communityId
+          && request.resource.data.hostApproved == resource.data.hostApproved
+        );
+      allow delete: if resource == null
+        || isCommunityHost(resource.data.communityId)
+        || isPlatformOwner();
+    }
+
+    // 6. Submitted Face Scans & Community Duplicate-Face Registry
+    match /face_profiles/{uid} {
+      allow get: if isSignedIn() && (
+        request.auth.uid == uid
+        || isCommunityHost(resource.data.communityId)
+        || isPlatformOwner()
+      );
+      allow list: if isCommunityHost(resource.data.communityId) || isPlatformOwner();
+      allow write: if isSignedIn()
+        && request.auth.uid == uid
+        && (
+          (isRegistered() && userDoc().communityId == request.resource.data.communityId)
+          || getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.communityId == request.resource.data.communityId
+        );
+      allow delete: if resource == null
+        || isCommunityHost(resource.data.communityId)
+        || isPlatformOwner();
+    }
+
+    match /face_signatures/{sigId} {
+      allow read: if isPlatformOwner() || (isSignedIn() && userDoc().communityId == resource.data.communityId);
+      allow write: if isSignedIn()
+        && (
+          (isRegistered() && userDoc().communityId == request.resource.data.communityId)
+          || getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.communityId == request.resource.data.communityId
+        )
+        && (request.resource.data.uid == request.auth.uid || isCommunityHost(request.resource.data.communityId));
+      allow delete: if resource == null
+        || isCommunityHost(resource.data.communityId)
+        || isPlatformOwner();
+    }
+
+    // 7. Elections, Nominations, Unlinkable Ballots & Host-Published Results
+    match /elections/{electionId} {
+      allow read: if sameCommunityMember(resource.data.communityId) || isPlatformOwner();
+      allow create: if (isCommunityHost(request.resource.data.communityId) && isApprovedCommunity(request.resource.data.communityId))
+        || isPlatformOwner();
+      allow update, delete: if isCommunityHost(resource.data.communityId) || isPlatformOwner();
+
+      match /nominations/{nominationId} {
+        allow read: if sameCommunityMember(electionDoc(electionId).communityId) || isPlatformOwner();
+        allow create: if (
+          isApprovedStudent(electionDoc(electionId).communityId)
+          && isApprovedCommunity(electionDoc(electionId).communityId)
+          && request.resource.data.studentUid == request.auth.uid
+          && request.resource.data.status == 'pending'
+        ) || isCommunityHost(electionDoc(electionId).communityId) || isPlatformOwner();
+        allow update: if isCommunityHost(electionDoc(electionId).communityId) || isPlatformOwner();
+        allow delete: if isCommunityHost(electionDoc(electionId).communityId)
+          || isPlatformOwner()
+          || (
+            isApprovedStudent(electionDoc(electionId).communityId)
+            && resource.data.studentUid == request.auth.uid
+            && resource.data.status == 'pending'
+          );
+      }
+
+      match /voter_participation/{studentUid} {
+        allow read: if isSignedIn() && (
+          request.auth.uid == studentUid
+          || isCommunityHost(electionDoc(electionId).communityId)
+          || isPlatformOwner()
+        );
+        allow create: if isApprovedStudent(electionDoc(electionId).communityId)
+          && isApprovedCommunity(electionDoc(electionId).communityId)
+          && request.auth.uid == studentUid
+          && !exists(/databases/$(database)/documents/elections/$(electionId)/voter_participation/$(studentUid))
+          && electionDoc(electionId).status != 'closed'
+          && (
+            electionDoc(electionId).status == 'active'
+            || (
+              request.time >= electionDoc(electionId).startAt - duration.value(2, 'm')
+              && request.time < electionDoc(electionId).endAt
+            )
+          );
+        allow update, delete: if false;
+      }
+
+      match /ballots/{ballotId} {
+        allow read: if isCommunityHost(electionDoc(electionId).communityId) || isPlatformOwner();
+        allow create: if isApprovedStudent(electionDoc(electionId).communityId)
+          && isApprovedCommunity(electionDoc(electionId).communityId)
+          && !('studentUid' in request.resource.data)
+          && electionDoc(electionId).status != 'closed'
+          && (
+            electionDoc(electionId).status == 'active'
+            || (
+              request.time >= electionDoc(electionId).startAt - duration.value(2, 'm')
+              && request.time < electionDoc(electionId).endAt
+            )
+          );
+        allow update, delete: if false;
+      }
+
+      match /results/{docId} {
+        allow read: if isCommunityHost(electionDoc(electionId).communityId)
+          || isPlatformOwner()
+          || (
+            isApprovedStudent(electionDoc(electionId).communityId)
+            && electionDoc(electionId).resultsPublished == true
+          );
+        allow write: if isCommunityHost(electionDoc(electionId).communityId) || isPlatformOwner();
+      }
+    }
+
+    // 8. Community Audit Log
+    match /audit_logs/{logId} {
+      allow read: if isCommunityHost(resource.data.communityId) || isPlatformOwner();
+      allow create: if isSignedIn() && userDoc().communityId == request.resource.data.communityId;
+      allow update, delete: if isPlatformOwner();
+    }
+  }
+}
